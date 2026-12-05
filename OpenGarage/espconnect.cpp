@@ -34,6 +34,9 @@ og_wifi::Selection station_selection;
 static og_wifi::Selection::Scan station_scan = og_wifi::Selection::Scan::NONE;
 static uint32_t station_scan_ms = 0;
 static bool station_was_online = false, station_scan_broken = false;
+// Probe scans while waiting out a long backoff; see service_station_network.
+static bool station_probe = false, station_probe_retried = false;
+static uint32_t station_probe_ms = 0, station_probe_attempts = 0;
 static const char *station_selection_result = "Idle";
 
 const char *station_selection_status() { return station_selection_result; }
@@ -46,6 +49,13 @@ static void begin_station_scan(const char *ssid, og_wifi::Selection::Scan scan) 
 	// path disconnects an in-progress attempt. Connected scans retain the link.
 	WiFi.scanNetworks(true, true, scan == og_wifi::Selection::Scan::CONFIRM ? station_selection.confirm_channel() : 0,
 		 reinterpret_cast<uint8_t *>(const_cast<char *>(ssid)));
+}
+
+static bool usable_scan_result(int i, const char *ssid, const char *pass) {
+	if (WiFi.SSID(i) != ssid) return false;
+	const uint8_t enc = WiFi.encryptionType(i);
+	// No downgrade to an open network when a password is configured.
+	return *pass ? (enc == ENC_TYPE_CCMP || enc == ENC_TYPE_TKIP || enc == ENC_TYPE_AUTO) : enc == ENC_TYPE_NONE;
 }
 
 // Full STA radio reset. Reapplies settings the SDK does not keep across modes.
@@ -84,7 +94,7 @@ void service_station_network(const char *ssid, const char *pass, bool critical_b
 		station_selection_result = different ? "Connected to different AP" : "Connected";
 	} else if (!online && station_was_online) station_selection.disconnected();
 	station_was_online = online;
-	if (online) station_offline = false;
+	if (online) station_offline = station_probe_retried = false;
 	else if (!station_offline) { station_offline = true; station_offline_since = station_radio_reset_ms = now; }
 	station_selection.sample(now, online ? WiFi.RSSI() : -127);
 
@@ -103,10 +113,7 @@ void service_station_network(const char *ssid, const char *pass, bool critical_b
 			station_selection_result = "Scan timed out; plain SSID recovery";
 		} else if (selection_enabled) {
 			for (int i=0; i<n; ++i) {
-				if (WiFi.SSID(i) != ssid) continue;
-				const uint8_t enc = WiFi.encryptionType(i);
-				// No downgrade to an open network when a password is configured.
-				if (*pass ? (enc != ENC_TYPE_CCMP && enc != ENC_TYPE_TKIP && enc != ENC_TYPE_AUTO) : enc != ENC_TYPE_NONE) continue;
+				if (!usable_scan_result(i, ssid, pass)) continue;
 				og_wifi::AccessPoint ap;
 				memcpy(ap.bssid, WiFi.BSSID(i), 6); ap.channel = WiFi.channel(i);
 				ap.rssi = WiFi.RSSI(i); ap.valid = true;
@@ -123,7 +130,25 @@ void service_station_network(const char *ssid, const char *pass, bool critical_b
 			}
 		} else station_selection.cancel();
 		WiFi.scanDelete();
-		if (completed == Scan::RECOVERY) station_recovery.scan_finished(now);
+		if (station_probe) {
+			// The AP was absent at the last attempt and is visible again: retry now
+			// instead of waiting out a backoff of up to five minutes. Credential
+			// failures report other reasons and keep their full backoff. At most
+			// one early retry per backoff step: roam() does not advance the
+			// backoff, and an AP that is visible but never joinable must not be
+			// retried every probe.
+			station_probe = false;
+			bool seen = false;
+			for (int i=0; i<n && !seen; ++i) seen = usable_scan_result(i, ssid, pass);
+			if (seen && (station_disconnect_reason == WIFI_DISCONNECT_REASON_BEACON_TIMEOUT ||
+			             station_disconnect_reason == WIFI_DISCONNECT_REASON_NO_AP_FOUND) &&
+			    station_recovery.state() == og_wifi::Recovery::State::WAITING &&
+			    !(station_probe_retried && station_recovery.attempts() == station_probe_attempts + 1)) {
+				station_probe_retried = true; station_probe_attempts = station_recovery.attempts();
+				station_recovery.roam(now);
+				station_selection_result = "Network visible again; retrying";
+			}
+		} else if (completed == Scan::RECOVERY) station_recovery.scan_finished(now);
 		// A connected scan that lost its link must not carry a roam candidate
 		// into offline recovery. Recovery will schedule its own fresh scan.
 		if (completed != Scan::RECOVERY && !online && station_recovery.state() != og_wifi::Recovery::State::WAITING)
@@ -140,6 +165,17 @@ void service_station_network(const char *ssid, const char *pass, bool critical_b
 	}
 
 	if (station_scan_broken && WiFi.scanComplete() >= 0) WiFi.scanDelete(); // discard a late callback
+	// While waiting out a long backoff after the AP vanished (router reboot or
+	// outage), look for it every 30 s. Scans run only between attempts.
+	if (!online && !critical_busy && !motion_busy && !station_scan_broken && station_scan == Scan::NONE &&
+	    station_recovery.state() == og_wifi::Recovery::State::WAITING &&
+	    station_recovery.retry_in_ms(now) > 30000 && uint32_t(now-station_probe_ms) >= 30000 &&
+	    (station_disconnect_reason == WIFI_DISCONNECT_REASON_BEACON_TIMEOUT ||
+	     station_disconnect_reason == WIFI_DISCONNECT_REASON_NO_AP_FOUND)) {
+		station_probe = true; station_probe_ms = now;
+		begin_station_scan(ssid, Scan::RECOVERY);
+		return;
+	}
 	const bool select = selection_enabled && !station_scan_broken;
 	const auto action = station_recovery.step(now, online, critical_busy, motion_busy,
 		select && !station_selection.plain_next);
@@ -241,6 +277,9 @@ void start_network_sta(const char *ssid, const char *pass, const char *hostname,
 		station_recovery.start(millis());
 		station_selection.reset(); station_scan = og_wifi::Selection::Scan::NONE;
 		station_scan_broken = station_was_online = false;
+		// A probe scan in flight would otherwise claim the next recovery scan
+		// and leave recovery waiting for scan_finished() forever.
+		station_probe = station_probe_retried = station_offline = false;
 	} else {
 		WiFi.begin(ssid, pass);
 		WiFi.setAutoReconnect(true);
