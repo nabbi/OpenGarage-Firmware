@@ -23,6 +23,7 @@
 #include "espconnect.h"
 #include "OpenGarage.h"
 #include "json_escape.h"
+#include "gateway_ping.h"
 
 og_wifi::Recovery station_recovery;
 uint8_t station_disconnect_reason = 0;
@@ -81,6 +82,13 @@ static uint32_t station_offline_since = 0, station_radio_reset_ms = 0, station_r
 uint32_t station_offline_ms() { return station_offline ? millis()-station_offline_since : 0; }
 uint32_t station_radio_resets() { return station_radio_reset_count; }
 
+// A link can stay "connected" with an address while no frame reaches the
+// gateway; WiFi.status() never changes and recovery never starts.
+static og_wifi::GatewayWatch station_gateway;
+static uint32_t station_gateway_reset_count = 0;
+uint32_t station_gateway_resets() { return station_gateway_reset_count; }
+bool station_gateway_armed() { return station_gateway.armed(); }
+
 void service_station_network(const char *ssid, const char *pass, bool critical_busy, bool motion_busy,
                              bool selection_enabled, bool roam_busy) {
 	using Scan = og_wifi::Selection::Scan;
@@ -91,12 +99,30 @@ void service_station_network(const char *ssid, const char *pass, bool critical_b
 		const bool different = station_selection.target.valid && !station_selection.target.same(WiFi.BSSID());
 		if (different) station_selection.cancel();
 		station_selection.connected(now);
+		station_gateway.connected(now, uint32_t(WiFi.gatewayIP()));
 		station_selection_result = different ? "Connected to different AP" : "Connected";
-	} else if (!online && station_was_online) station_selection.disconnected();
+	} else if (!online && station_was_online) { station_selection.disconnected(); station_gateway.disconnected(); }
 	station_was_online = online;
 	if (online) station_offline = station_probe_retried = false;
 	else if (!station_offline) { station_offline = true; station_offline_since = station_radio_reset_ms = now; }
 	station_selection.sample(now, online ? WiFi.RSSI() : -127);
+
+	if (gateway_ping_take_reply()) station_gateway.reply(now);
+	if (online && station_scan == Scan::NONE) {
+		if (station_gateway.silent(now) && !critical_busy && !motion_busy) {
+			// The gateway answered before and has not for 3 min (longer after
+			// repeated trips). Treat the link as lost; recovery reconnects.
+			++station_gateway_reset_count;
+			reset_station_radio();
+			online = false; station_was_online = false;
+			station_selection.disconnected(); station_selection.cancel();
+			station_gateway.tripped();
+			station_selection_result = "Gateway silent; radio reset";
+		} else if (station_gateway.due(now)) {
+			station_gateway.sent(now);
+			gateway_ping_send(uint32_t(WiFi.gatewayIP()));
+		}
+	}
 
 	if (station_scan != Scan::NONE) {
 		const int n = WiFi.scanComplete();
@@ -280,6 +306,7 @@ void start_network_sta(const char *ssid, const char *pass, const char *hostname,
 		// A probe scan in flight would otherwise claim the next recovery scan
 		// and leave recovery waiting for scan_finished() forever.
 		station_probe = station_probe_retried = station_offline = false;
+		station_gateway = og_wifi::GatewayWatch();
 	} else {
 		WiFi.begin(ssid, pass);
 		WiFi.setAutoReconnect(true);

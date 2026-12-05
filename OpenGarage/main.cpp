@@ -577,6 +577,8 @@ static void append_debug_details(const OTF::Request &req, DebugJson &json) {
 	json += F(",\"wifi_timeouts\":"); json += station_recovery.timeouts();
 	json += F(",\"wifi_disconnects\":"); json += station_recovery.disconnects();
 	json += F(",\"wifi_radio_resets\":"); json += station_radio_resets();
+	json += F(",\"wifi_gateway_armed\":"); json += station_gateway_armed() ? 1 : 0;
+	json += F(",\"wifi_gateway_resets\":"); json += station_gateway_resets();
 	json += F(",\"wifi_retry_in_ms\":"); json += station_recovery.retry_in_ms(millis());
 	json += F(",\"wifi_disconnect_reason\":"); json += station_disconnect_reason;
 	json += F(",\"wifi_selection\":\""); json += station_selection_status(); json += F("\"");
