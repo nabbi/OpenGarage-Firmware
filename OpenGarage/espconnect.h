@@ -50,6 +50,8 @@ extern og_wifi::Recovery station_recovery;
 extern uint8_t station_disconnect_reason;
 extern og_wifi::Selection station_selection;
 const char *station_selection_status();
+uint32_t station_offline_ms();
+uint32_t station_radio_resets();
 void service_station_network(const char *ssid, const char *pass, bool critical_busy, bool motion_busy, bool selection_enabled = false, bool roam_busy = false);
 #include "htmls.h"
 

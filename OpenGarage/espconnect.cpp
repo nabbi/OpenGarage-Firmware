@@ -48,6 +48,29 @@ static void begin_station_scan(const char *ssid, og_wifi::Selection::Scan scan) 
 		 reinterpret_cast<uint8_t *>(const_cast<char *>(ssid)));
 }
 
+// Full STA radio reset. Reapplies settings the SDK does not keep across modes.
+static void reset_station_radio() {
+	const auto hostname = WiFi.hostname();
+	WiFi.mode(WIFI_OFF);
+	// mode() reports SDK failures; never leave the radio off until the next
+	// attempt. WiFi.begin() would retry enableSTA, but only once per backoff.
+	for (int tries = 0; tries < 3 && !WiFi.mode(WIFI_STA); ++tries) {}
+	WiFi.setPhyMode(station_phy);
+	WiFi.hostname(hostname.c_str());
+	WiFi.setAutoReconnect(false);
+	WiFi.setSleep(false);
+	WiFi.setOutputPower(20.5);
+	// Reapply configured addressing before the next connection. A radio
+	// reset must not rely on SDK retention of static IP/DNS.
+	OpenGarage::config_ip();
+}
+
+// Continuous offline time, for escalation by the caller.
+static bool station_offline = false;
+static uint32_t station_offline_since = 0, station_radio_reset_ms = 0, station_radio_reset_count = 0;
+uint32_t station_offline_ms() { return station_offline ? millis()-station_offline_since : 0; }
+uint32_t station_radio_resets() { return station_radio_reset_count; }
+
 void service_station_network(const char *ssid, const char *pass, bool critical_busy, bool motion_busy,
                              bool selection_enabled, bool roam_busy) {
 	using Scan = og_wifi::Selection::Scan;
@@ -61,6 +84,8 @@ void service_station_network(const char *ssid, const char *pass, bool critical_b
 		station_selection_result = different ? "Connected to different AP" : "Connected";
 	} else if (!online && station_was_online) station_selection.disconnected();
 	station_was_online = online;
+	if (online) station_offline = false;
+	else if (!station_offline) { station_offline = true; station_offline_since = station_radio_reset_ms = now; }
 	station_selection.sample(now, online ? WiFi.RSSI() : -127);
 
 	if (station_scan != Scan::NONE) {
@@ -71,16 +96,7 @@ void service_station_network(const char *ssid, const char *pass, bool critical_b
 			// A missing scan callback must not strand recovery. Reset only the
 			// radio and use SSID-only recovery for this boot; scanDelete alone
 			// cannot cancel a scan in the pinned core. No MCU reboot/flash write.
-			const auto hostname = WiFi.hostname();
-			WiFi.mode(WIFI_OFF); WiFi.mode(WIFI_STA);
-			WiFi.setPhyMode(station_phy);
-			WiFi.hostname(hostname.c_str());
-			WiFi.setAutoReconnect(false);
-			WiFi.setSleep(false);
-			WiFi.setOutputPower(20.5);
-			// Reapply configured addressing before the fallback connection. A
-			// radio reset must not rely on SDK retention of static IP/DNS.
-			OpenGarage::config_ip();
+			reset_station_radio();
 			station_scan_broken = true; station_selection.plain_next = true;
 			online = false; station_was_online = false;
 			station_selection.disconnected(); station_selection.cancel();
@@ -112,6 +128,15 @@ void service_station_network(const char *ssid, const char *pass, bool critical_b
 		// into offline recovery. Recovery will schedule its own fresh scan.
 		if (completed != Scan::RECOVERY && !online && station_recovery.state() != og_wifi::Recovery::State::WAITING)
 			station_selection.cancel();
+	}
+
+	// Plain reconnects cannot clear a wedged radio. After 10 min offline, reset
+	// the radio between attempts, at most once per 10 min.
+	if (!online && station_offline && uint32_t(now-station_radio_reset_ms) >= 600000 &&
+	    station_recovery.state() == og_wifi::Recovery::State::WAITING) {
+		station_radio_reset_ms = now; ++station_radio_reset_count;
+		reset_station_radio();
+		station_selection_result = "Offline 10 min; radio reset";
 	}
 
 	if (station_scan_broken && WiFi.scanComplete() >= 0) WiFi.scanDelete(); // discard a late callback
